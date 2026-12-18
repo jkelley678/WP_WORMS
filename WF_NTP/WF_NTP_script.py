@@ -122,19 +122,90 @@ def run_tracker(settings, stdout_queue=None):
 
     if settings["stop_after_example_output"]:
         return print_data, None
-    track = form_trajectories(locations, settings)
-
-    results = extract_data(track, settings)
-    if not check_for_worms(results["particle_dataframe"].index,
-                           settings):
+    if not any(len(frame_locations) for frame_locations in locations):
+        results = empty_results(settings)
+        write_results_file(results, settings)
+        video.release()
         print('No worms detected. Stopping!')
         return print_data, None
-    # Output
+
+    track = form_trajectories(locations, settings)
+    if track.empty:
+        results = empty_results(settings, track)
+        write_results_file(results, settings)
+        video.release()
+        print('No worms detected. Stopping!')
+        return print_data, None
+
+    results = extract_data(track, settings)
+    has_worms = check_for_worms(results["particle_dataframe"].index)
     write_results_file(results, settings)
+    if not has_worms:
+        print('No worms detected. Stopping!')
+        video.release()
+        return print_data, None
 
     print('Done (in %.1f minutes).' % ((time.time() - t0) / 60.))
     video.release()
     return print_data, results['particle_dataframe'].loc[:, "bends"]
+
+
+def make_frame_segments(start_frame, frame_count, segment_frames,
+                        overlap_frames):
+    """Return (start, length) pairs covering a frame range with overlap."""
+    if start_frame < 0:
+        raise ValueError("Start frame must not be negative.")
+    if frame_count <= 0:
+        raise ValueError("Frame count must be greater than zero.")
+    if segment_frames <= 0:
+        raise ValueError("Segment size must be greater than zero.")
+    if overlap_frames < 0 or overlap_frames >= segment_frames:
+        raise ValueError(
+            "Overlap must be non-negative and smaller than segment size.")
+
+    segments = []
+    step = segment_frames - overlap_frames
+    offset = 0
+    while offset < frame_count:
+        length = min(segment_frames, frame_count - offset)
+        segments.append((start_frame + offset, length))
+        if offset + length == frame_count:
+            break
+        offset += step
+    return segments
+
+
+def empty_results(settings, track=None):
+    """Create empty analysis results with the normal report columns."""
+    particle_columns = [
+        'bends', 'BPM', 'bends_in_movie', 'Speed', 'Max speed',
+        'Dist per bend', 'Area', 'Appears in frames', 'Moving', 'Region',
+        'Round ratio', 'eccentricity',
+    ]
+    particle_dataframe = pd.DataFrame(columns=particle_columns)
+    particle_dataframe = particle_dataframe.astype({
+        'bends': object,
+        'Moving': bool,
+    })
+    if track is None:
+        track = pd.DataFrame(columns=['particle', 'frame'])
+
+    cutoff_filter_data = None
+    if settings["cutoff_filter"]:
+        cutoff_filter_data = {
+            'original_particles': 0,
+            'frames': [],
+            'list_number': [],
+            'removed_particles_cutoff': 0,
+        }
+
+    return {
+        'cutoff_filter_data': cutoff_filter_data,
+        'extra_filter_spurious_worms': 0,
+        'particle_dataframe': particle_dataframe,
+        'track': track,
+        'region_particles': defaultdict(list),
+    }
 
 
 class Video:
@@ -152,8 +223,7 @@ class Video:
                     - settings["start_frame"])
         self.start_frame = settings["start_frame"]
         limit_images_to = settings["limit_images_to"]
-        if (limit_images_to and limit_images_to < (
-                self.len - self.start_frame)):
+        if limit_images_to and limit_images_to < self.len:
             self.len = limit_images_to
         self.grey = grey
         if grey:
@@ -473,6 +543,9 @@ def extract_data(track, settings):
 
     particle_dataframe.drop(drop_list, inplace=True)
 
+    if particle_dataframe.empty:
+        return empty_results(settings, track)
+
     # BPM
     fps = settings["fps"]
     for index in particle_dataframe.index:
@@ -648,16 +721,9 @@ def prune_fully(skel_labeled):
     return skel_labeled
 
 
-def check_for_worms(particles, settings):
+def check_for_worms(particles):
     """Check if any worms have been detected."""
-    if len(particles) == 0:
-        with open(os.path.join(settings["save_as"], 'results.txt'), 'w') as f:
-            f.write('---------------------------------\n')
-            f.write('    Results for %s \n' % settings["video_filename"])
-            f.write('---------------------------------\n\n')
-            f.write('No worms detected. Check your settings.\n\n')
-        return False
-    return True
+    return len(particles) > 0
 
 
 def make_region_paths(regions):
@@ -867,10 +933,14 @@ def write_stats(settings, results, f, paralyzed_stats=True, prepend='',
         f.write(prepend + 'Paralyzed worms: %i\n' % stats['n_paralyzed'])
         f.write(prepend + 'Total worms: %i\n' %
                 stats['max_number_worms_present'])
-        f.write(prepend + 'Moving ratio: %.6f\n' %
-                (float(stats['n_moving']) / stats['count']))
-        f.write(prepend + 'Paralyzed ratio: %.6f\n' %
-                (float(stats['n_paralyzed']) / stats['count']))
+        if stats['count'] > 0:
+            moving_ratio = float(stats['n_moving']) / stats['count']
+            paralyzed_ratio = float(stats['n_paralyzed']) / stats['count']
+        else:
+            moving_ratio = np.nan
+            paralyzed_ratio = np.nan
+        f.write(prepend + 'Moving ratio: %.6f\n' % moving_ratio)
+        f.write(prepend + 'Paralyzed ratio: %.6f\n' % paralyzed_ratio)
         if stats['n_paralyzed'] > 0:
             f.write(prepend + 'Moving-to-paralyzed ratio: %.6f\n' % (float(
                 stats['n_moving']) / stats['n_paralyzed']))
@@ -920,10 +990,35 @@ def statistics(results, settings, mask=None):
     else:
         max_number_worms_present = max(
             [len([1 for p in set(P[T == t]) if p in df.index])
-             for t in set(T)])
+             for t in set(T)],
+            default=0)
     count = len(df)
     n_moving = np.sum(df.loc[:, "Moving"])
     n_paralyzed = len(df) - n_moving
+
+    if count == 0:
+        empty_stats = {
+            key: np.nan for key in (
+                'bpm_mean', 'bpm_std', 'bpm_median', 'bpm_mean_std',
+                'bends_in_movie_mean', 'bends_in_movie_std',
+                'bends_in_movie_median', 'bends_in_movie_mean_std',
+                'vel_mean', 'vel_std', 'vel_median', 'vel_mean_std',
+                'area_mean', 'area_std', 'area_mean_std',
+                'max_speed_mean', 'max_speed_std', 'max_speed_mean_std',
+                'move_per_bend_mean', 'move_per_bend_std',
+                'move_per_bend_mean_std', 'round_ratio_mean',
+                'round_ratio_std', 'round_ratio_mean_std',
+                'eccentricity_mean', 'eccentricity_std',
+                'eccentricity_mean_std',
+            )
+        }
+        empty_stats.update({
+            'max_number_worms_present': max_number_worms_present,
+            'n_paralyzed': 0,
+            'n_moving': 0,
+            'count': 0,
+        })
+        return empty_stats
 
     appears_in = df.loc[:, "Appears in frames"]
     bpm_mean, bpm_std = mean_std(df.loc[:, "BPM"], appears_in)
@@ -1057,9 +1152,6 @@ def write_results_file(results, settings):
                     pars = np.asarray(results["region_particles"][reg], int)
                 except TypeError:
                     pars = [int(results["region_particles"][reg])]
-                if len(pars) == 0:
-                    f.write('Nothing found in region.\n\n')
-                    continue
                 indices = [idx for idx in pars if idx in df.index]
 
                 # All worms

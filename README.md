@@ -21,4 +21,4 @@ Please read all instructions in our Nature Protocols paper https://doi.org/10.10
 
 # Demos
 
-Demo-data, including the movie, the generated thresholding images and settings file, can be downloaded via https://doi.org/10.17863/CAM.46983.
+Demo-data, including the movie, the generated thresholding images and settings file, can be downloaded via 3.

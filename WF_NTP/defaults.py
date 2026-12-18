@@ -13,7 +13,7 @@ https://creativecommons.org/licenses/by-nc-sa/4.0/.
 DEFAULTS = {
     'video_filename': ('', str),
     'start_frame': (0, int),
-    'limit_images_to': (None, int),
+    'limit_images_to': (500, int),
     'fps': (20, float),
     'px_to_mm': (0.04, float),
     'darkfield': (False, bool),

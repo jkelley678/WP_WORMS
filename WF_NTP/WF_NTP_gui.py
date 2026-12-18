@@ -33,6 +33,7 @@ from WF_NTP.WF_NTP_script import (
     run_tracker as _run_tracker)
 from WF_NTP.WF_NTP_script import (
     print_images, print_example_frame, StdoutRedirector, save_settings)
+from WF_NTP.WF_NTP_script import make_frame_segments
 
 
 class MainApplication(tk.Frame):
@@ -43,7 +44,7 @@ class MainApplication(tk.Frame):
         self.jobindex = 0
         self.jobs = {}
         self.job_buttons = {}
-        self.pool = mp.Pool()
+        self.pool = mp.Pool(processes=4, maxtasksperchild=1)
         self.manager = mp.Manager()
         self.stdout_queue = self.manager.Queue()
         self.editing_job = False
@@ -803,6 +804,19 @@ class AddJob(tk.Toplevel):
         outputframes = tk.Entry(outputframes_label, width=15)
         font_size = tk.LabelFrame(outputinfo_frame, text="Font size")
         font_size_entry = tk.Entry(font_size, width=15)
+        segments_frame = tk.LabelFrame(output_frame, text="Batch segments")
+        self.create_segments = tk.IntVar(value=0)
+        segments_box = tk.Checkbutton(
+            segments_frame, text="Create overlapping segment jobs",
+            variable=self.create_segments)
+        segment_size_label = tk.LabelFrame(
+            segments_frame, text="Segment size (frames)")
+        self.segment_size = tk.Entry(segment_size_label, width=10)
+        self.segment_size.insert(0, '500')
+        overlap_label = tk.LabelFrame(
+            segments_frame, text="Overlap (frames)")
+        self.segment_overlap = tk.Entry(overlap_label, width=10)
+        self.segment_overlap.insert(0, '250')
 
         self.widgets['save_as'] = outputname
         self.widgets['output_overlayed_images'] = outputframes
@@ -811,6 +825,7 @@ class AddJob(tk.Toplevel):
         output_frame.grid(row=8, sticky='w')
         outputdirframe.grid(row=0, column=0)
         outputinfo_frame.grid(row=1, column=0, sticky='w')
+        segments_frame.grid(row=2, column=0, sticky='w', pady=4)
 
 
         outputname.grid(row=0, padx=10)
@@ -819,8 +834,13 @@ class AddJob(tk.Toplevel):
         outputframes_label.grid(row=0, sticky='w', padx=10)
         outputframes.grid(row=0, column=0, sticky='w', padx=10)
         font_size.grid(row=0, column=1, sticky='w', padx=10)
+        segments_box.grid(row=0, column=0, sticky='w', padx=10)
+        segment_size_label.grid(row=0, column=1, sticky='w', padx=10)
+        overlap_label.grid(row=0, column=2, sticky='w', padx=10)
 
         font_size_entry.pack(side='left', padx=3)
+        self.segment_size.pack(side='left', padx=3)
+        self.segment_overlap.pack(side='left', padx=3)
         # ------ Buttons ------
         add_job_btn_frame = tk.Frame(self)
         if editing:
@@ -840,6 +860,9 @@ class AddJob(tk.Toplevel):
 
     def fill_values(self, job=None):
         """Fill values with default or job if not None."""
+        if job:
+            self.update_video_info(job['video_filename'])
+
         for key in self.widgets:
             widget = self.widgets[key]
             dtype = DEFAULTS[key][1]
@@ -876,8 +899,6 @@ class AddJob(tk.Toplevel):
                     widget.configure(state='readonly')
             elif isinstance(widget, tk.IntVar):
                 widget.set(value)
-        if job:
-            self.update_video_info(job['video_filename'])
 
     def add_to_job(self, job, fieldname, inputfield, typeconv):
         if isinstance(inputfield, typeconv):
@@ -926,7 +947,55 @@ class AddJob(tk.Toplevel):
             else:
                 widget = self.widgets[key]
                 dtype = DEFAULTS[key][1]
-                self.add_to_job(job, key, widget, dtype)
+                if not self.add_to_job(job, key, widget, dtype):
+                    return
+
+        if self.create_segments.get():
+            try:
+                segment_frames = int(self.segment_size.get())
+                overlap_frames = int(self.segment_overlap.get())
+                video_names = job['video_filename'].split(', ')
+                start_frame = job['start_frame']
+                requested_frames = job['limit_images_to']
+                if not job['save_as']:
+                    raise ValueError("Choose an output folder first.")
+
+                segmented_jobs = []
+                for video_index, video_name in enumerate(video_names):
+                    capture = cv2.VideoCapture(video_name)
+                    video_frames = int(
+                        capture.get(cv2.CAP_PROP_FRAME_COUNT))
+                    capture.release()
+                    if video_frames <= start_frame:
+                        raise ValueError(
+                            "Selected frame range does not overlap video: "
+                            + video_name)
+                    available_frames = min(
+                        requested_frames,
+                        video_frames - start_frame)
+                    segments = make_frame_segments(
+                        start_frame, available_frames, segment_frames,
+                        overlap_frames)
+                    video_stem = os.path.splitext(
+                        os.path.basename(video_name))[0]
+                    for segment_start, segment_length in segments:
+                        segment_job = deepcopy(job)
+                        segment_job['video_filename'] = video_name
+                        segment_job['start_frame'] = segment_start
+                        segment_job['limit_images_to'] = segment_length
+                        segment_name = '{}_frames_{}-{}'.format(
+                            video_stem, segment_start,
+                            segment_start + segment_length)
+                        if len(video_names) > 1:
+                            segment_name = '{}_{}'.format(
+                                segment_name, video_index + 1)
+                        segment_job['save_as'] = os.path.join(
+                            job['save_as'], segment_name)
+                        segmented_jobs.append(segment_job)
+                os.makedirs(job['save_as'], exist_ok=True)
+            except (TypeError, ValueError, OSError) as error:
+                tkinter.messagebox.showerror('Error', str(error))
+                return
 
         if self.editing:
             name = self.widgets['video_filename'].get().split('/')[-1]
@@ -934,7 +1003,11 @@ class AddJob(tk.Toplevel):
             self.parent.log('Edited job "%s".' % name)
             del self.parent.job_buttons[self.edit_index]
             del self.parent.jobs[self.edit_index]
-        self.parent.add_job(job)
+        if self.create_segments.get():
+            for segment_job in segmented_jobs:
+                self.parent.add_job(segment_job)
+        else:
+            self.parent.add_job(job)
         self.destroy()
 
     def update_video_info(self, filename, filenames=None):
@@ -960,8 +1033,11 @@ class AddJob(tk.Toplevel):
         self.videoinfo.config(text='Size: %dx%d    Number of frames: %d'
                               '    Frames per second guesstimate: %d'
                               % (width, height, n_frames, fps))
+        limit_images_to = min(
+            DEFAULTS['limit_images_to'][0], int(n_frames))
         self.widgets['limit_images_to'].delete(0, tk.END)
-        self.widgets['limit_images_to'].insert(0, '%d' % n_frames)
+        self.widgets['limit_images_to'].insert(
+            0, '%d' % limit_images_to)
         self.widgets['fps'].delete(0, tk.END)
         self.widgets['fps'].insert(0, '%d' % fps)
 
